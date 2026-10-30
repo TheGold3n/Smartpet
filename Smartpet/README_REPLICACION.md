@@ -1,3 +1,5 @@
+> **Guía histórica:** el servidor Python y las credenciales/APK mencionados aquí no describen el Android activo. Para U2 usar dos teléfonos con la misma APK reconstruida y el handshake SALT;V3. Ver el README raíz y Smartpet/docs/PROTOCOLO_SESION.md. No se ha verificado interoperabilidad Android–ESP32/Python.
+
 # 🐾 SmartPet Station - Guía de Replicación e Instalación en Cualquier PC (Modo 100% Wi-Fi Standalone)
 
 Esta guía explica cómo instalar y ejecutar el proyecto **SmartPet Station** en **cualquier otra computadora y teléfono móvil**, sin necesidad de Android Studio, sin cables y **sin depuración por USB**.

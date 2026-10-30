@@ -10,6 +10,7 @@ import java.io.BufferedReader
 import java.io.PrintWriter
 import java.io.IOException
 import java.util.UUID
+import java.util.Base64
 import javax.crypto.spec.SecretKeySpec
 
 abstract class EnlaceBase(
@@ -56,14 +57,31 @@ abstract class EnlaceBase(
         val plazo = launch { delay(10_000); cerrarSocket() }
         try {
             _estado.value = "Verificando PIN..."
-            var key = Cripto.deriveAESKey(pin)
+            // V3 negocia una sal pública nueva; nunca acepta el handshake de sal fija.
+            val salt = if (servidor) {
+                val nueva = Cripto.nuevaSal()
+                salida.println("SALT;V3;${Base64.getEncoder().encodeToString(nueva)}")
+                salida.flush()
+                if (salida.checkError()) throw IOException("No se pudo enviar la sal")
+                nueva
+            } else {
+                val campos = leer(reader).split(';')
+                if (campos.size != 3 || campos[0] != "SALT" || campos[1] != "V3" ||
+                    !campos[2].matches(Regex("[A-Za-z0-9+/]{22}==")))
+                    throw IOException("Sal o versión de vinculación inválida")
+                val recibida = Base64.getDecoder().decode(campos[2])
+                if (recibida.size != 16 || Base64.getEncoder().encodeToString(recibida) != campos[2])
+                    throw IOException("Sal de vinculación inválida")
+                recibida
+            }
+            var key = Cripto.deriveAESKey(pin, salt)
             val id: String
             if (servidor) {
                 val cifrado = leer(reader)
                 var hello = Cripto.decrypt(cifrado, key)
                 var capacidad = "operador"
                 if (hello == null && pinLectura != null) {
-                    key = Cripto.deriveAESKey(pinLectura)
+                    key = Cripto.deriveAESKey(pinLectura, salt)
                     hello = Cripto.decrypt(cifrado, key)
                     capacidad = "observador"
                 }

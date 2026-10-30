@@ -5,3 +5,7 @@
 **/local.properties
 **/*.apk
 **/*.aab
+
+# Archivos auxiliares privados y generador obsoleto
+**/.codex-remote-attachments/
+**/generate_files.py

@@ -1,187 +1,74 @@
-/*
- * =========================================================================================
- * PROYECTO: SmartPet Station
- * NODO: ESP32 #2 - Nodo de Actuadores (Actuator Node)
- * 
- * RESPONSABILIDAD:
- * - Control de actuadores de potencia del dispensador e hidratador:
- *   1. Servomotor MG996R (GPIO 13): Compuerta de la tolva dosificadora de alimento.
- *   2. Driver MOSFET IRF520 (GPIO 12): Bomba sumergible 12V DC para recirculación de agua.
- * - Recepción y parseo de tramas JSON recibidas desde el ESP32 #3 (Hub) por UART2.
- * - Control temporal NO BLOQUEANTE (sin delay) mediante millis().
- * - Emisión de confirmaciones (ACK) por UART2 hacia el Hub tras procesar los comandos.
- * - Mecanismo de Fail-Safe local (apagado forzado ante comando de emergencia o timeout de bomba).
- * 
- * COMPATIBILIDAD: Wokwi Simulator & Hardware Real ESP32 DevKit v1
- * =========================================================================================
- */
-
+// SmartPet U3: authenticated UART, local watchdog, bounded command validation.
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <ESP32Servo.h>
-
-// ---------------- ASIGNACIÓN DE PINES (SEGÚN ESPECIFICACIÓN TÉCNICA v2.2) ----------------
-const int PIN_SERVO_PWM    = 13; // Señal PWM de control hacia Servomotor MG996R
-const int PIN_MOSFET_PUMP  = 12; // Gate de conmutación de potencia hacia Driver IRF520 (Bomba 12V)
-
-// Bus UART Inter-nodo desde/hacia ESP32 #3 (Hub)
-const int UART_RX          = 16; // RX2
-const int UART_TX          = 17; // TX2
-
-// ---------------- PARÁMETROS DEL SERVOMOTOR Y DOSIFICACIÓN ----------------
-const int SERVO_CLOSED_ANGLE = 0;   // Ángulo de compuerta cerrada
-const int SERVO_OPEN_ANGLE   = 85;  // Ángulo de apertura de dosificación
-
-Servo dispenserServo;
-
-// Variables de estado del dispensador
-bool isDispensing = false;
-unsigned long dispenseStartTime = 0;
-unsigned long dispenseDuration = 0;
-
-// Variables de estado y seguridad de la bomba de agua
-bool pumpState = false;
-unsigned long pumpStartTime = 0;
-const unsigned long MAX_PUMP_RUN_MS = 60000; // Fail-safe: Máximo 60 segundos continuos de encendido
-
-// ---------------- FUNCIONES DE CONTROL DE HARDWARE ----------------
-
-// Envía confirmación ACK formateada en JSON hacia el Hub
-void sendAck(const char* action, const char* status, int extraValue = -1) {
-  StaticJsonDocument<200> doc;
-  doc["node"]   = "ESP32_2";
-  doc["ack"]    = action;
-  doc["status"] = status;
-  if (extraValue >= 0) {
-    doc["value"] = extraValue;
-  }
-
-  serializeJson(doc, Serial2);
-  Serial2.println();
-
-  Serial.print(F("[ESP32 #2 -> Hub ACK] "));
-  serializeJson(doc, Serial);
-  Serial.println();
+#include "../config.h"
+#include "../common/SmartPetProtocol.h"
+using namespace SmartPet;
+SecureUart hub(Serial2);
+Servo gate;
+constexpr int SERVO_PIN=13,PUMP_PIN=12,CLOSED_ANGLE=0,OPEN_ANGLE=85;
+// Calibration must be measured with the actual servo and food; this is a time estimate.
+constexpr unsigned long MS_PER_GRAM=SMARTPET_DISPENSE_MS_PER_GRAM,MAX_PUMP_MS=60000;
+static_assert(MS_PER_GRAM>=1 && MS_PER_GRAM<=1000,"Invalid calibration");
+bool pump=false,dispensing=false,waterOk=false;
+String request,dispenseRequest,pumpRequest;
+unsigned long dispenseAt=0,dispenseMs=0,pumpAt=0,heartbeatAt=0,lastStatus=0;
+void ack(const char* action,const char* status) {
+  StaticJsonDocument<192> doc; doc["node"]="ESP32_2"; doc["ack"]=action; doc["status"]=status; doc["request"]=request;
+  String out; serializeJson(doc,out); hub.send(out);
 }
-
-// Inicia la maniobra de dispensado con apertura angular no bloqueante
-void executeDispense(int grams) {
-  if (isDispensing) {
-    Serial.println(F("[ESP32 #2] AVISO: Operación de dispensado ya en curso, ignorando nueva solicitud."));
-    return;
-  }
-
-  // Duración estimada: 40 ms por gramo, acotado entre 800 ms y 5000 ms por seguridad mecánica
-  dispenseDuration = constrain(grams * 40, 800, 5000);
-  
-  Serial.printf("[ESP32 #2] Ejecutando apertura de compuerta para %d gramos (%lu ms)...\n", grams, dispenseDuration);
-  dispenserServo.write(SERVO_OPEN_ANGLE);
-  dispenseStartTime = millis();
-  isDispensing = true;
-
-  // Confirmar recepción e inicio de la maniobra
-  sendAck("DISPENSE", "IN_PROGRESS", grams);
+void stopAll(bool notify=true) {
+  bool wasPump=pump,wasDispensing=dispensing; gate.write(CLOSED_ANGLE); digitalWrite(PUMP_PIN,LOW); pump=false; dispensing=false;
+  String saved=request;
+  if(notify&&wasPump) { request=pumpRequest; ack("PUMP","OFF"); }
+  if(notify&&wasDispensing) { request=dispenseRequest; ack("DISPENSE","STOPPED"); }
+  request=saved;
 }
-
-// Controla el estado digital del MOSFET de la bomba de agua
-void setPumpState(bool state) {
-  pumpState = state;
-  digitalWrite(PIN_MOSFET_PUMP, state ? HIGH : LOW);
-  
-  if (state) {
-    pumpStartTime = millis();
-    Serial.println(F("[ESP32 #2] Bomba de agua: ENCENDIDA (12V activa)."));
-    sendAck("PUMP", "ON");
-  } else {
-    Serial.println(F("[ESP32 #2] Bomba de agua: APAGADA."));
-    sendAck("PUMP", "OFF");
+void process(const String& raw) {
+  StaticJsonDocument<256> doc;
+  if(deserializeJson(doc,raw)) return;
+  const char* cmd=doc["cmd"] | "";
+  if(strcmp(cmd,"HEARTBEAT")) {
+    request=doc["request"] | "";
+    if(strcmp(cmd,"EMERGENCY_STOP")&&!hex32(request)) return;
+  }
+  if(!strcmp(cmd,"HEARTBEAT")) {
+    if(!doc["water_ok"].is<bool>()||!doc["control_ok"].is<bool>()) return;
+    if(!doc["control_ok"].as<bool>()) { stopAll(); waterOk=false; return; }
+    heartbeatAt=millis(); waterOk=doc["water_ok"].as<bool>();
+    if(!waterOk&&pump) { digitalWrite(PUMP_PIN,LOW); pump=false; ack("PUMP","OFF"); }
+  } else if(!strcmp(cmd,"EMERGENCY_STOP")) { stopAll(); ack("EMERGENCY_STOP","EXECUTED"); }
+  else if(!strcmp(cmd,"PUMP")) {
+    if(!doc["state"].is<bool>()) { ack("PUMP","REJECTED"); return; }
+    bool on=doc["state"].as<bool>();
+    if(on&&(!waterOk||millis()-heartbeatAt>3000||pump)) { ack("PUMP","REJECTED"); return; }
+    pump=on; pumpRequest=request; if(on) pumpAt=millis(); digitalWrite(PUMP_PIN,on?HIGH:LOW); ack("PUMP",on?"ON":"OFF");
+  } else if(!strcmp(cmd,"DISPENSE")) {
+    if(!doc["portion_g"].is<int>()) { ack("DISPENSE","REJECTED"); return; }
+    int grams=doc["portion_g"].as<int>();
+    if(grams<10||grams>100||dispensing||millis()-heartbeatAt>3000) { ack("DISPENSE","REJECTED"); return; }
+    dispenseRequest=request;
+    dispenseMs=constrain(grams*MS_PER_GRAM,800UL,5000UL); dispenseAt=millis();
+    gate.write(OPEN_ANGLE); dispensing=true; ack("DISPENSE","IN_PROGRESS");
   }
 }
-
-// Parada de emergencia forzada (Fail-Safe por caída de comunicación o timeout)
-void emergencyStop() {
-  Serial.println(F("[ESP32 #2] ¡PARADA DE EMERGENCIA ACTIVADA!"));
-  dispenserServo.write(SERVO_CLOSED_ANGLE);
-  isDispensing = false;
-  setPumpState(false);
-  sendAck("EMERGENCY_STOP", "EXECUTED");
-}
-
 void setup() {
-  // Serial0 para depuración por USB
-  Serial.begin(115200);
-  delay(100);
-
-  // Serial2 para comunicación inter-nodo
-  Serial2.begin(115200, SERIAL_8N1, UART_RX, UART_TX);
-
-  Serial.println(F("=================================================="));
-  Serial.println(F("[ESP32 #2 - Actuadores] Inicializando actuadores..."));
-
-  // Configuración de pin MOSFET de bomba
-  pinMode(PIN_MOSFET_PUMP, OUTPUT);
-  digitalWrite(PIN_MOSFET_PUMP, LOW);
-
-  // Configuración del Servomotor mediante timers de hardware del ESP32
-  ESP32PWM::allocateTimer(0);
-  dispenserServo.setPeriodHertz(50); // Frecuencia estándar para servo analógico (50 Hz)
-  dispenserServo.attach(PIN_SERVO_PWM, 500, 2400); // Rango de pulsos en microsegundos
-  dispenserServo.write(SERVO_CLOSED_ANGLE); // Posición inicial: tolva cerrada
-
-  Serial.println(F("[ESP32 #2 - Actuadores] Servo en 0° (Cerrado), Bomba en OFF."));
-  Serial.println(F("[ESP32 #2 - Actuadores] Listo y escuchando comandos por UART2."));
-  Serial.println(F("=================================================="));
+  pinMode(PUMP_PIN,OUTPUT); digitalWrite(PUMP_PIN,LOW);
+  gate.setPeriodHertz(50); gate.attach(SERVO_PIN,500,2400); gate.write(CLOSED_ANGLE);
+  Serial.begin(115200); Serial2.begin(115200,SERIAL_8N1,16,17);
+  if(!hub.begin(SMARTPET_ACTUATOR_KEY_HEX)) { Serial.println("Provisionar clave UART"); while(true) delay(1000); }
 }
-
 void loop() {
-  unsigned long currentMillis = millis();
-
-  // 1. Control no bloqueante de cierre de compuerta del servo
-  if (isDispensing && (currentMillis - dispenseStartTime >= dispenseDuration)) {
-    dispenserServo.write(SERVO_CLOSED_ANGLE);
-    isDispensing = false;
-    Serial.println(F("[ESP32 #2] Dosificación completada. Tolva cerrada."));
-    sendAck("DISPENSE", "COMPLETED");
+  hub.poll(); String raw; if(hub.receive(raw)) process(raw);
+  unsigned long now=millis();
+  if(!hub.fresh()||now-heartbeatAt>3000) { waterOk=false; stopAll(); }
+  if(dispensing&&now-dispenseAt>=dispenseMs) { gate.write(CLOSED_ANGLE); dispensing=false; request=dispenseRequest; ack("DISPENSE","COMPLETED"); }
+  if(pump&&now-pumpAt>=MAX_PUMP_MS) { digitalWrite(PUMP_PIN,LOW); pump=false; request=pumpRequest; ack("PUMP","TIMEOUT"); }
+  if(now-lastStatus>=1000) {
+    lastStatus=now;
+    StaticJsonDocument<192> doc; doc["node"]="ESP32_2"; doc["pump"]=pump; doc["dispensing"]=dispensing;
+    String out; serializeJson(doc,out); hub.send(out);
   }
-
-  // 2. Fail-safe autónomo por tiempo máximo de bomba encendida (previene desbordes o daños por trabajo en seco)
-  if (pumpState && (currentMillis - pumpStartTime >= MAX_PUMP_RUN_MS)) {
-    Serial.println(F("[ESP32 #2] ALERTA DE SEGURIDAD: Tiempo máximo de bomba excedido. Apagando preventivamente."));
-    setPumpState(false);
-  }
-
-  // 3. Procesamiento de comandos JSON entrantes desde ESP32 #3 (Hub)
-  if (Serial2.available() > 0) {
-    String jsonString = Serial2.readStringUntil('\n');
-    jsonString.trim();
-
-    if (jsonString.length() > 0) {
-      StaticJsonDocument<256> doc;
-      DeserializationError error = deserializeJson(doc, jsonString);
-
-      if (!error) {
-        const char* cmd = doc["cmd"];
-
-        if (cmd != nullptr) {
-          if (strcmp(cmd, "DISPENSE") == 0) {
-            int grams = doc["portion_g"] | 50; // 50g por defecto si no se especifica
-            executeDispense(grams);
-          } 
-          else if (strcmp(cmd, "PUMP") == 0) {
-            bool state = doc["state"] | false;
-            setPumpState(state);
-          } 
-          else if (strcmp(cmd, "EMERGENCY_STOP") == 0) {
-            emergencyStop();
-          } 
-          else {
-            Serial.printf("[ESP32 #2] Comando no reconocido: %s\n", cmd);
-          }
-        }
-      } else {
-        Serial.printf("[ESP32 #2] Error al parsear JSON inter-nodo: %s\n", error.c_str());
-      }
-    }
-  }
+  delay(1);
 }
-

@@ -1,500 +1,218 @@
-/*
- * =========================================================================================
- * PROYECTO: SmartPet Station
- * NODO: ESP32 #3 - Hub Maestro / Gateway Hub & Bridge
- * 
- * RESPONSABILIDAD:
- * - Orquestador central del sistema SmartPet Station:
- *   1. Servidor Socket TCP en puerto 5050 (Compatible con App Android).
- *   2. Capa Criptográfica AES-256-GCM nativa (mbedtls) con derivación de clave PBKDF2-HMAC-SHA256:
- *      - PIN usuario: "123456" (configurable)
- *      - Salt estática: "SmartPetSalt_123"
- *      - Iteraciones: 10,000 | Clave: 256 bits (32 bytes)
- *      - Formato paquete TCP: Base64(IV_12B + Ciphertext + Tag_16B) + '\n'
- *   3. Enrutamiento bidireccional de tramas:
- *      - Android -> Descifrado -> JSON inter-nodo por UART2 hacia ESP32 #2 (Actuadores).
- *      - ESP32 #1 (Sensores) por UART2 -> JSON -> Cifrado AES-GCM -> Android (Socket TCP).
- *   4. Mecanismo Fail-Safe OT: Desactivación inmediata de actuadores si se pierde la conexión
- *      inalámbrica o inactividad mayor a 5 segundos (5000 ms).
- *   5. Lógica Autónoma RTC DS3231 (I2C GPIO 21/22): Dispensado programado sin depender de red.
- * 
- * COMPATIBILIDAD: Wokwi Simulator & Hardware Real ESP32 DevKit v1
- * =========================================================================================
- */
-
+// SmartPet U3 — Wi-Fi TCP 5050, Android V3 + authenticated UART links.
 #include <Arduino.h>
 #include <WiFi.h>
+#include <ArduinoJson.h>
+#include "../config.h"
+#include "../common/SmartPetProtocol.h"
+using namespace SmartPet;
+#if SMARTPET_ENABLE_RTC
 #include <Wire.h>
 #include <RTClib.h>
-#include <ArduinoJson.h>
-
-// Librerías criptográficas nativas de ESP-IDF / mbedtls
-#include "mbedtls/md.h"
-#include "mbedtls/gcm.h"
-#include "mbedtls/base64.h"
-
-// ---------------- CONFIGURACIÓN DE RED Y PUERTO ----------------
-const char* AP_SSID          = "SmartPet_Station";
-const char* AP_PASS          = "12345678"; // Red de acceso local directa
-const int   TCP_PORT         = 5050;
-
-WiFiServer tcpServer(TCP_PORT);
-WiFiClient currentClient;
-
-// ---------------- PARÁMETROS CRIPTOGRÁFICOS AES-256-GCM ----------------
-const char* DEFAULT_PIN      = "123456";
-const char* KDF_SALT         = "SmartPetSalt_123";
-const int   KDF_ITERATIONS   = 10000;
-const size_t KEY_SIZE_BYTES  = 32; // 256 bits
-const size_t GCM_IV_LEN      = 12; // 96 bits según estándar GCM
-const size_t GCM_TAG_LEN     = 16; // 128 bits de etiqueta de autenticación
-
-uint8_t aesKey[KEY_SIZE_BYTES];
-bool isKeyDerived = false;
-
-// ---------------- ASIGNACIÓN DE PINES (SEGÚN ESPECIFICACIÓN TÉCNICA v2.2) ----------------
-const int PIN_I2C_SDA        = 21; // RTC DS3231 SDA
-const int PIN_I2C_SCL        = 22; // RTC DS3231 SCL
-const int UART_RX            = 16; // RX2 conectado a TX de los nodos
-const int UART_TX            = 17; // TX2 conectado a RX de los nodos
-
-// ---------------- VARIABLES DE CONTROL, RTC Y FAIL-SAFE ----------------
+#include <Preferences.h>
 RTC_DS3231 rtc;
-bool rtcFound = false;
+Preferences rtcStore;
+bool rtcReady=false;
+#endif
+bool autonomousActive=false;
 
-const int TARGET_HOUR        = 8;
-const int TARGET_MIN         = 30;
-const int TARGET_GRAMS       = 60;
-bool dispenseExecutedToday   = false;
+WiFiServer server(5050);
+WiFiClient client;
+SecureUart sensors(Serial1),actuators(Serial2);
+uint8_t controlKey[32]{},readKey[32]{},sessionKey[32]{};
+String tcpBuffer,session,clientNonce,serverNonce,nodeAccess;
+uint64_t received=0,sent=0;
+int stage=0;
+unsigned long started=0,lastRx=0,lastPing=0,lastTelemetry=0,lastHeartbeat=0,retryAfter=0;
+float weight=0; bool water=false,food=false,sensorOk=false,pump=false,dispensing=false;
+unsigned long sensorAt=0;
+String pending,pendingRequest;
+unsigned long pendingAt=0;
 
-unsigned long lastRTCCheck   = 0;
-const unsigned long RTC_INTERVAL_MS = 1000;
-
-// Variables de Fail-Safe de conexión inalámbrica
-unsigned long lastClientActivity = 0;
-bool clientWasConnected      = false;
-const unsigned long FAILSAFE_TIMEOUT_MS = 5000; // 5 segundos sin conexión apaga actuadores
-
-// Últimos datos de telemetría conocidos de ESP32 #1
-float lastWeightG            = 0.0;
-String lastWaterStatus       = "EMPTY";
-String lastFoodStatus        = "EMPTY";
-unsigned long lastTelemetrySentToApp = 0;
-const unsigned long APP_TELEMETRY_INTERVAL_MS = 2000;
-
-// =========================================================================================
-// FUNCIONES CRIPTOGRÁFICAS (PBKDF2-HMAC-SHA256 & AES-256-GCM)
-// =========================================================================================
-
-// Deriva la clave AES de 256 bits usando PBKDF2WithHmacSHA256 (100% compatible ESP32 / Wokwi)
-bool deriveKeyFromPin(const char* pin, const char* salt, uint8_t* outputKey) {
-  const mbedtls_md_info_t* md_info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-  if (!md_info) return false;
-
-  size_t salt_len = strlen(salt);
-  size_t pin_len = strlen(pin);
-
-  // U_1 = HMAC-SHA256(pin, salt || 0x00 0x00 0x00 0x01)
-  uint8_t salt_block[64];
-  if (salt_len + 4 > sizeof(salt_block)) return false;
-  memcpy(salt_block, salt, salt_len);
-  salt_block[salt_len]     = 0x00;
-  salt_block[salt_len + 1] = 0x00;
-  salt_block[salt_len + 2] = 0x00;
-  salt_block[salt_len + 3] = 0x01;
-
-  uint8_t u[32];
-  if (mbedtls_md_hmac(md_info, (const unsigned char*)pin, pin_len, salt_block, salt_len + 4, u) != 0) {
-    return false;
+bool sendRaw(const String& text) {
+  String frame=encrypt(text,sessionKey);
+  return !frame.isEmpty()&&client.println(frame)>0;
+}
+void sendMessage(const String& text) {
+  if(stage!=3||sent>=INT64_MAX) return;
+  if(!sendRaw("V2;"+session+";S;"+String((unsigned long long)++sent)+";"+text)) client.stop();
+}
+void stopActuators(const String& request="") { autonomousActive=false; actuators.send("{\"cmd\":\"EMERGENCY_STOP\",\"request\":\""+request+"\"}"); }
+void disconnect() {
+  stopActuators(); client.stop(); stage=0; session=""; nodeAccess=""; tcpBuffer=""; pending=""; pendingRequest="";
+  mbedtls_platform_zeroize(controlKey,32); mbedtls_platform_zeroize(readKey,32); mbedtls_platform_zeroize(sessionKey,32);
+}
+void error(const String& key,const String& reason) { sendMessage("ERROR;"+key+";"+reason); }
+bool freshSensors() { return sensorOk&&millis()-sensorAt<=5000&&sensors.fresh(); }
+void processCommand(const String& msg) {
+  int a=msg.indexOf(';'),b=msg.indexOf(';',a+1);
+  if(a<0||b<0||msg.indexOf(';',b+1)>=0) { disconnect(); return; }
+  String type=msg.substring(0,a),key=msg.substring(a+1,b),value=msg.substring(b+1);
+  if(key.isEmpty()||value.isEmpty()||key.length()>128||value.length()>128) { disconnect(); return; }
+  if(type=="PING") return;
+  if(type!="CMD") { disconnect(); return; }
+  if(nodeAccess!="operador") { error(key,"Permiso de operador requerido"); return; }
+  if(key=="emergency_stop" && value=="ON") {
+#if SMARTPET_ENABLE_RTC
+    if(rtcReady) { DateTime n=rtc.now(); if(rtcStore.putUInt("stopDay",n.year()*10000+n.month()*100+n.day())!=sizeof(uint32_t)) rtcReady=false; }
+#endif
+    pending=key; pendingRequest=randomHex(); pendingAt=millis(); stopActuators(pendingRequest); return; }
+  if(!pending.isEmpty()) { error(key,"Operacion pendiente"); return; }
+  StaticJsonDocument<192> doc;
+  if(key=="pump"&&value=="OFF") { doc["cmd"]="PUMP"; doc["state"]=false; }
+  else {
+    if(!freshSensors()||!actuators.fresh()) { error(key,"Sensores o actuadores sin datos vigentes"); return; }
+    if(key=="dispense") {
+      uint64_t grams;
+      if(!positiveCounter(value,grams)||grams<10||grams>100||weight+grams>100||!food||dispensing) { error(key,"Racion invalida o tolva vacia"); return; }
+      doc["cmd"]="DISPENSE"; doc["portion_g"]=(int)grams;
+    } else if(key=="pump"&&value=="ON"&&water) { doc["cmd"]="PUMP"; doc["state"]=true; }
+    else { error(key,"Orden invalida o agua insuficiente"); return; }
   }
-
-  // T_1 = U_1
-  for (int i = 0; i < 32; i++) {
-    outputKey[i] = u[i];
+  pendingRequest=randomHex(); doc["request"]=pendingRequest;
+  String out; serializeJson(doc,out);
+  if(!actuators.send(out)) { error(key,"Actuador no vinculado"); return; }
+  pending=key; pendingAt=millis();
+}
+void processFrame(const String& line) {
+  String plain;
+  if(stage==1) {
+    bool operatorPin=decrypt(line,controlKey,plain);
+    if(!operatorPin&&!decrypt(line,readKey,plain)) { retryAfter=millis()+1000; disconnect(); return; }
+    int p=plain.indexOf(';',6);
+    if(!plain.startsWith("HELLO;")||p<0||!hex32(plain.substring(p+1))) { disconnect(); return; }
+    String role=plain.substring(6,p);
+    if(role!="operador"&&role!="observador") { disconnect(); return; }
+    nodeAccess=operatorPin&&role=="operador"?"operador":"observador";
+    memcpy(sessionKey,operatorPin?controlKey:readKey,32);
+    clientNonce=plain.substring(p+1); serverNonce=randomHex();
+    if(!sendRaw("CHALLENGE;"+clientNonce+";"+serverNonce)) { disconnect(); return; }
+    stage=2;
+  } else if(stage==2) {
+    if(!decrypt(line,sessionKey,plain)||plain!="AUTH;"+serverNonce) { disconnect(); return; }
+    if(!sendRaw("READY;"+nodeAccess)) { disconnect(); return; }
+    stage=3; session=clientNonce+serverNonce; received=sent=0; lastRx=millis();
+    mbedtls_platform_zeroize(controlKey,32); mbedtls_platform_zeroize(readKey,32);
+    sensors.send("{\"cmd\":\"READ\"}");
+    sendMessage("META;origen;ESP32");
+    // Binary float switch, not a continuous percentage measurement.
+    sendMessage("META;agua;BINARIA");
+  } else if(stage==3) {
+    if(!decrypt(line,sessionKey,plain)) { disconnect(); return; }
+    String prefix="V2;"+session+";C;";
+    if(!plain.startsWith(prefix)) { disconnect(); return; }
+    int p=plain.indexOf(';',prefix.length()); uint64_t count;
+    if(p<0||!positiveCounter(plain.substring(prefix.length(),p),count)||count<=received) { disconnect(); return; }
+    received=count; lastRx=millis(); processCommand(plain.substring(p+1));
   }
-
-  // Iteraciones restantes
-  for (int count = 1; count < KDF_ITERATIONS; count++) {
-    if (mbedtls_md_hmac(md_info, (const unsigned char*)pin, pin_len, u, 32, u) != 0) {
-      return false;
+}
+void readNodes() {
+  String raw;
+  if(sensors.receive(raw)) {
+    StaticJsonDocument<384> doc;
+    if(!deserializeJson(doc,raw)&&doc["node"]=="ESP32_1") {
+      float w=doc["dish_weight_g"] | NAN;
+      const char* ws=doc["water_status"] | ""; const char* fs=doc["food_status"] | "";
+      sensorOk=doc["status"]=="OK"&&isfinite(w)&&w>=0&&w<=100&&
+        (!strcmp(ws,"FULL")||!strcmp(ws,"EMPTY"))&&(!strcmp(fs,"FULL")||!strcmp(fs,"EMPTY"));
+      if(sensorOk) { weight=w; water=!strcmp(ws,"FULL"); food=!strcmp(fs,"FULL"); sensorAt=millis(); }
+      if(!sensorOk||!water) stopActuators();
     }
-    for (int i = 0; i < 32; i++) {
-      outputKey[i] ^= u[i];
-    }
   }
-
-  return true;
-}
-
-// Cifra un payload de texto con AES-256-GCM y empaqueta en Base64: IV(12) + Ciphertext + Tag(16)
-String encryptAndPackage(const String& plaintext) {
-  if (!isKeyDerived) return "";
-
-  // 1. Generar IV aleatorio de 12 bytes usando el generador de entropía por hardware del ESP32
-  uint8_t iv[GCM_IV_LEN];
-  for (size_t i = 0; i < GCM_IV_LEN; i += 4) {
-    uint32_t r = esp_random();
-    memcpy(&iv[i], &r, (GCM_IV_LEN - i >= 4) ? 4 : (GCM_IV_LEN - i));
-  }
-
-  size_t ptLen = plaintext.length();
-  uint8_t ciphertext[ptLen];
-  uint8_t tag[GCM_TAG_LEN];
-
-  // 2. Cifrado autenticado AES-GCM
-  mbedtls_gcm_context gcm;
-  mbedtls_gcm_init(&gcm);
-  mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, aesKey, 256);
-
-  int ret = mbedtls_gcm_crypt_and_tag(
-    &gcm,
-    MBEDTLS_GCM_ENCRYPT,
-    ptLen,
-    iv, GCM_IV_LEN,
-    NULL, 0, // Sin datos adicionales autenticados (AAD)
-    (const unsigned char*)plaintext.c_str(),
-    ciphertext,
-    GCM_TAG_LEN,
-    tag
-  );
-  mbedtls_gcm_free(&gcm);
-
-  if (ret != 0) {
-    Serial.printf("[ESP32 #3 Hub] Error en mbedtls_gcm_crypt_and_tag: %d\n", ret);
-    return "";
-  }
-
-  // 3. Concatenar: IV (12) + Ciphertext (ptLen) + Tag (16)
-  size_t totalRawLen = GCM_IV_LEN + ptLen + GCM_TAG_LEN;
-  uint8_t rawBuffer[totalRawLen];
-  memcpy(rawBuffer, iv, GCM_IV_LEN);
-  memcpy(rawBuffer + GCM_IV_LEN, ciphertext, ptLen);
-  memcpy(rawBuffer + GCM_IV_LEN + ptLen, tag, GCM_TAG_LEN);
-
-  // 4. Codificar en Base64
-  size_t b64Len = 0;
-  mbedtls_base64_encode(NULL, 0, &b64Len, rawBuffer, totalRawLen);
-  unsigned char b64Buffer[b64Len + 1];
-  mbedtls_base64_encode(b64Buffer, b64Len + 1, &b64Len, rawBuffer, totalRawLen);
-  b64Buffer[b64Len] = '\0';
-
-  return String((char*)b64Buffer);
-}
-
-// Decodifica Base64 y descifra con verificación de integridad AES-256-GCM
-bool unpackageAndDecrypt(const String& b64Message, String& outputPlaintext) {
-  if (!isKeyDerived) return false;
-
-  // 1. Decodificar Base64 a buffer binario
-  size_t rawLen = 0;
-  mbedtls_base64_decode(NULL, 0, &rawLen, (const unsigned char*)b64Message.c_str(), b64Message.length());
-
-  if (rawLen < (GCM_IV_LEN + GCM_TAG_LEN)) {
-    Serial.println(F("[ESP32 #3 Hub] Trama descartada: Longitud Base64 menor a cabecera IV+Tag mínima."));
-    return false;
-  }
-
-  uint8_t rawBuffer[rawLen];
-  if (mbedtls_base64_decode(rawBuffer, rawLen, &rawLen, (const unsigned char*)b64Message.c_str(), b64Message.length()) != 0) {
-    Serial.println(F("[ESP32 #3 Hub] Error de decodificación Base64."));
-    return false;
-  }
-
-  // 2. Extraer componentes: IV(12) + Ciphertext(rawLen - 28) + Tag(16)
-  uint8_t iv[GCM_IV_LEN];
-  memcpy(iv, rawBuffer, GCM_IV_LEN);
-
-  size_t cipherLen = rawLen - GCM_IV_LEN - GCM_TAG_LEN;
-  uint8_t ciphertext[cipherLen];
-  memcpy(ciphertext, rawBuffer + GCM_IV_LEN, cipherLen);
-
-  uint8_t tag[GCM_TAG_LEN];
-  memcpy(tag, rawBuffer + GCM_IV_LEN + cipherLen, GCM_TAG_LEN);
-
-  // 3. Descifrado autenticado y verificación del Auth Tag
-  uint8_t decrypted[cipherLen + 1];
-  mbedtls_gcm_context gcm;
-  mbedtls_gcm_init(&gcm);
-  mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, aesKey, 256);
-
-  int ret = mbedtls_gcm_auth_decrypt(
-    &gcm,
-    cipherLen,
-    iv, GCM_IV_LEN,
-    NULL, 0,
-    tag, GCM_TAG_LEN,
-    ciphertext,
-    decrypted
-  );
-  mbedtls_gcm_free(&gcm);
-
-  if (ret != 0) {
-    Serial.printf("[ESP32 #3 Hub] FALLO CRÍTICO DE AUTENTICACIÓN GCM (ret=%d): Clave incorrecta o paquete manipulado.\n", ret);
-    return false;
-  }
-
-  decrypted[cipherLen] = '\0';
-  outputPlaintext = String((char*)decrypted);
-  return true;
-}
-
-// =========================================================================================
-// RUTINAS DE COMUNICACIÓN Y FAIL-SAFE
-// =========================================================================================
-
-// Envía comando a los actuadores por UART2 inter-nodo
-void sendInterNodeCommand(const String& cmdJson) {
-  Serial2.println(cmdJson);
-  Serial.print(F("[ESP32 #3 -> Bus UART2] "));
-  Serial.println(cmdJson);
-}
-
-// Dispara la parada de emergencia en el bus inter-nodo
-void triggerEmergencyStop() {
-  Serial.println(F("[ESP32 #3 Hub] ¡FAIL-SAFE ACTIVADO! Caída de enlace inalámbrico (>5s). Apagando actuadores..."));
-  StaticJsonDocument<128> doc;
-  doc["cmd"] = "EMERGENCY_STOP";
-  doc["reason"] = "COMM_TIMEOUT";
-  
-  String out;
-  serializeJson(doc, out);
-  sendInterNodeCommand(out);
-}
-
-// Enviar mensaje cifrado al cliente TCP Android
-void sendEncryptedToAndroid(const String& plaintext) {
-  if (currentClient && currentClient.connected()) {
-    String encryptedPkg = encryptAndPackage(plaintext);
-    if (encryptedPkg.length() > 0) {
-      currentClient.print(encryptedPkg);
-      currentClient.print("\n"); // Delimitador de línea requerido por Android
-      Serial.printf("[ESP32 #3 -> Android Cifrado] Claro: \"%s\" | Pkg: %s...\n", 
-                    plaintext.c_str(), encryptedPkg.substring(0, 20).c_str());
+  if(actuators.receive(raw)) {
+    StaticJsonDocument<256> doc;
+    if(!deserializeJson(doc,raw)&&doc["node"]=="ESP32_2") {
+      if(doc["pump"].is<bool>()&&doc["dispensing"].is<bool>()) {
+        pump=doc["pump"].as<bool>(); dispensing=doc["dispensing"].as<bool>();
+      }
+      String action=doc["ack"] | "",status=doc["status"] | "";
+      if(action=="PUMP"&&status!="REJECTED") { pump=status=="ON"; sendMessage("ESTADO;pump;"+String(pump?"ON":"OFF")); }
+      if(action=="DISPENSE"&&status!="REJECTED") { dispensing=status=="IN_PROGRESS"; sendMessage("ESTADO;dispense;"+String(dispensing?"ON":"OFF")); }
+      String key=action=="DISPENSE"?"dispense":action=="PUMP"?"pump":action=="EMERGENCY_STOP"?"emergency_stop":"";
+      if(!key.isEmpty()&&key==pending&&String(doc["request"] | "")==pendingRequest) {
+        if(status=="REJECTED") error(key,"Orden rechazada por actuador");
+        else sendMessage("ACK;"+key+";"+status);
+        if(pending==key&&status!="IN_PROGRESS") { pending=""; autonomousActive=false; }
+      }
     }
   }
 }
-
-// Procesa una trama recibida desde Android en formato TIPO;CLAVE;VALOR
-void processDecryptedAndroidCommand(const String& plain) {
-  Serial.printf("[ESP32 #3 <- Android Descifrado] \"%s\"\n", plain.c_str());
-
-  int firstSep = plain.indexOf(';');
-  int secondSep = plain.indexOf(';', firstSep + 1);
-
-  if (firstSep == -1 || secondSep == -1) {
-    Serial.println(F("[ESP32 #3 Hub] Trama inválida: Se esperaba TIPO;CLAVE;VALOR"));
-    return;
-  }
-
-  String tipo  = plain.substring(0, firstSep);
-  String clave = plain.substring(firstSep + 1, secondSep);
-  String valor = plain.substring(secondSep + 1);
-
-  tipo.trim();
-  clave.trim();
-  valor.trim();
-
-  if (tipo.equalsIgnoreCase("CMD")) {
-    if (clave.equalsIgnoreCase("dispense")) {
-      int grams = (valor.equalsIgnoreCase("ON")) ? 50 : valor.toInt();
-      if (grams <= 0) grams = 50;
-
-      // Reenviar comando JSON a ESP32 #2
-      StaticJsonDocument<200> doc;
-      doc["cmd"] = "DISPENSE";
-      doc["portion_g"] = grams;
-      doc["timestamp"] = millis();
-      String out;
-      serializeJson(doc, out);
-      sendInterNodeCommand(out);
-
-      // Responder ACK a Android
-      sendEncryptedToAndroid("ACK;dispense;ON");
-    } 
-    else if (clave.equalsIgnoreCase("pump")) {
-      bool pumpOn = valor.equalsIgnoreCase("ON") || valor == "1";
-
-      StaticJsonDocument<200> doc;
-      doc["cmd"] = "PUMP";
-      doc["state"] = pumpOn;
-      String out;
-      serializeJson(doc, out);
-      sendInterNodeCommand(out);
-
-      // Responder ACK a Android
-      sendEncryptedToAndroid(pumpOn ? "ACK;pump;ON" : "ACK;pump;OFF");
-    }
-  }
+void checkAutonomousSchedule() {
+#if SMARTPET_ENABLE_RTC
+  // Clock must have been set explicitly. Never invent a date after RTC power loss.
+  if(!rtcReady||rtc.lostPower()||stage||autonomousActive||!pending.isEmpty()||!freshSensors()||!actuators.fresh()||!food||dispensing) return;
+  DateTime n=rtc.now();
+  if(!n.isValid()||n.hour()!=SMARTPET_RTC_HOUR||n.minute()!=SMARTPET_RTC_MINUTE||weight+SMARTPET_RTC_GRAMS>100) return;
+  uint32_t day=n.year()*10000+n.month()*100+n.day();
+  if(rtcStore.getUInt("lastDay",0)==day||rtcStore.getUInt("stopDay",0)==day) return;
+  // Record BEFORE enqueue: a reset or lost ACK must never double-dose this day.
+  if(rtcStore.putUInt("lastDay",day)!=sizeof(uint32_t)) return;
+  pendingRequest=randomHex();
+  StaticJsonDocument<192> doc; doc["cmd"]="DISPENSE"; doc["portion_g"]=SMARTPET_RTC_GRAMS; doc["request"]=pendingRequest;
+  String out; serializeJson(doc,out);
+  autonomousActive=true;
+  actuators.send("{\"cmd\":\"HEARTBEAT\",\"control_ok\":true,\"water_ok\":false}");
+  if(!actuators.send(out)) { autonomousActive=false; return; }
+  pending="dispense"; pendingAt=millis();
+#endif
 }
-
 void setup() {
-  Serial.begin(115200);
-  delay(100);
-
-  // Serial2 para bus inter-nodo con los otros 2 ESP32
-  Serial2.begin(115200, SERIAL_8N1, UART_RX, UART_TX);
-
-  Serial.println(F("=================================================="));
-  Serial.println(F("[ESP32 #3 - Hub Maestro] Inicializando sistema..."));
-
-  // 1. Derivación de clave criptográfica con PBKDF2
-  Serial.println(F("[ESP32 #3 Hub] Derivando clave AES-256 con PBKDF2-HMAC-SHA256 (10,000 iteraciones)..."));
-  if (deriveKeyFromPin(DEFAULT_PIN, KDF_SALT, aesKey)) {
-    isKeyDerived = true;
-    Serial.println(F("[ESP32 #3 Hub] Clave AES-256-GCM derivada con éxito. Criptografía lista."));
-  } else {
-    Serial.println(F("[ESP32 #3 Hub] ERROR CRÍTICO: Falló derivación de clave PBKDF2."));
+  Serial.begin(115200); Serial1.begin(115200,SERIAL_8N1,26,27); Serial2.begin(115200,SERIAL_8N1,16,17);
+  if(!pinValid(SMARTPET_CONTROL_PIN)||!pinValid(SMARTPET_READ_PIN)||!strcmp(SMARTPET_CONTROL_PIN,SMARTPET_READ_PIN)||
+      strlen(SMARTPET_AP_PASSWORD)<12||!strcmp(SMARTPET_AP_PASSWORD,"CHANGE_ME")||
+      !sensors.begin(SMARTPET_SENSOR_KEY_HEX)||!actuators.begin(SMARTPET_ACTUATOR_KEY_HEX)) {
+    Serial.println("Provisionar config.h antes de arrancar"); while(true) delay(1000);
   }
-
-  // 2. Inicialización de RTC DS3231 por I2C
-  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
-  if (rtc.begin()) {
-    rtcFound = true;
-    if (rtc.lostPower()) {
-      Serial.println(F("[ESP32 #3 Hub] RTC perdió energía, ajustando a fecha de compilación."));
-      rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
-    }
-    Serial.println(F("[ESP32 #3 Hub] RTC DS3231 conectado y sincronizado."));
-  } else {
-    Serial.println(F("[ESP32 #3 Hub] AVISO: Módulo RTC DS3231 no detectado (usando temporizador interno)."));
-  }
-
-  // 3. Inicio del Punto de Acceso Wi-Fi y Servidor TCP
+#if SMARTPET_ENABLE_RTC
+  static_assert(SMARTPET_RTC_HOUR<24 && SMARTPET_RTC_MINUTE<60 && SMARTPET_RTC_GRAMS>=10 && SMARTPET_RTC_GRAMS<=100,"Invalid RTC schedule");
+  Wire.begin(21,22); rtcReady=rtc.begin()&&!rtc.lostPower();
+  if(rtcReady) rtcReady=rtcStore.begin("smartpet-rtc",false);
+#endif
   WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID, AP_PASS);
-  IPAddress myIP = WiFi.softAPIP();
-
-  tcpServer.begin();
-  tcpServer.setNoDelay(true);
-
-  Serial.printf("[ESP32 #3 Hub] Wi-Fi AP Creado: \"%s\" | Pass: \"%s\"\n", AP_SSID, AP_PASS);
-  Serial.printf("[ESP32 #3 Hub] Servidor TCP escuchando en %s:%d\n", myIP.toString().c_str(), TCP_PORT);
-  Serial.println(F("=================================================="));
+  if(!WiFi.softAP(SMARTPET_AP_SSID,SMARTPET_AP_PASSWORD)) { while(true) delay(1000); }
+  server.begin(); server.setNoDelay(true); Serial.println(WiFi.softAPIP());
 }
-
 void loop() {
-  unsigned long currentMillis = millis();
-
-  // ---------------- GESTIÓN DEL CLIENTE TCP (ANDROID) ----------------
-  if (tcpServer.hasClient()) {
-    if (!currentClient || !currentClient.connected()) {
-      currentClient = tcpServer.available();
-      clientWasConnected = true;
-      lastClientActivity = currentMillis;
-      Serial.printf("[ESP32 #3 Hub] ¡Nueva conexión TCP establecida desde %s!\n", currentClient.remoteIP().toString().c_str());
-    } else {
-      // Rechazar conexiones concurrentes secundarias
-      WiFiClient rejected = tcpServer.available();
-      rejected.stop();
+  sensors.poll(); actuators.poll(); readNodes();
+  unsigned long now=millis();
+  if(now-lastHeartbeat>=1000) {
+    lastHeartbeat=now;
+    bool safe=(stage==3||autonomousActive)&&freshSensors()&&water;
+    actuators.send(String("{\"cmd\":\"HEARTBEAT\",\"control_ok\":")+((stage==3||autonomousActive)&&freshSensors()?"true":"false")+",\"water_ok\":"+(safe?"true":"false")+"}");
+    if(!freshSensors()||!actuators.fresh()) stopActuators();
+  }
+  if(server.hasClient()) {
+    WiFiClient incoming=server.available();
+    if(stage||((int32_t)(now-retryAfter)<0)) incoming.stop();
+    else {
+      stopActuators(); pending=""; client=incoming; uint8_t salt[16]; esp_fill_random(salt,16);
+      started=millis(); stage=1; tcpBuffer="";
+      client.println("SALT;V3;"+base64(salt,16));
+      if(!derive(SMARTPET_CONTROL_PIN,salt,controlKey)||!derive(SMARTPET_READ_PIN,salt,readKey)) disconnect();
     }
   }
-
-  // Si hay un cliente conectado, verificar recepción de paquetes cifrados
-  if (currentClient && currentClient.connected()) {
-    clientWasConnected = true;
-
-    if (currentClient.available()) {
-      lastClientActivity = currentMillis; // Actualizar watchdog Fail-Safe
-      String incomingB64 = currentClient.readStringUntil('\n');
-      incomingB64.trim();
-
-      if (incomingB64.length() > 0) {
-        String decryptedPlaintext;
-        if (unpackageAndDecrypt(incomingB64, decryptedPlaintext)) {
-          processDecryptedAndroidCommand(decryptedPlaintext);
-        } else {
-          Serial.println(F("[ESP32 #3 Hub] Paquete recibido descartado por error criptográfico."));
+  now=millis();
+  if(stage) {
+    if(!client.connected()||(stage<3&&now-started>10000)||(stage==3&&now-lastRx>8000)) disconnect();
+    else {
+      String line; if(readLine(client,tcpBuffer,line)) processFrame(line);
+      if(stage==3&&now-lastPing>=2000) { lastPing=now; sendMessage("PING;enlace;OK"); }
+      if(stage==3&&now-lastTelemetry>=2000) {
+        lastTelemetry=now;
+        sendMessage("META;origen;ESP32");
+        sendMessage("META;agua;BINARIA");
+        if(actuators.fresh()) {
+          sendMessage("ESTADO;pump;"+String(pump?"ON":"OFF"));
+          sendMessage("ESTADO;dispense;"+String(dispensing?"ON":"OFF"));
         }
-      }
-    }
-
-    // Envío periódico de telemetría consolidada hacia Android
-    if (currentMillis - lastTelemetrySentToApp >= APP_TELEMETRY_INTERVAL_MS) {
-      lastTelemetrySentToApp = currentMillis;
-      sendEncryptedToAndroid("LECTURA;peso;" + String(lastWeightG, 1));
-      sendEncryptedToAndroid("LECTURA;agua;" + lastWaterStatus);
-      sendEncryptedToAndroid("LECTURA;comida;" + lastFoodStatus);
-    }
-  } else {
-    // Si el cliente se desconectó abruptamente
-    if (clientWasConnected) {
-      clientWasConnected = false;
-      Serial.println(F("[ESP32 #3 Hub] Cliente TCP desconectado."));
-      triggerEmergencyStop();
-    }
-  }
-
-  // ---------------- FAIL-SAFE POR INACTIVIDAD DE RED ----------------
-  // Si el cliente sigue conectado pero no envía datos por más de FAILSAFE_TIMEOUT_MS (5s)
-  if (currentClient && currentClient.connected()) {
-    if (currentMillis - lastClientActivity >= FAILSAFE_TIMEOUT_MS) {
-      Serial.println(F("[ESP32 #3 Hub] ALERTA: Inactividad TCP > 5 segundos detectada."));
-      triggerEmergencyStop();
-      lastClientActivity = currentMillis; // Evita inundar el log
-    }
-  }
-
-  // ---------------- RECEPCIÓN DESDE EL BUS SERIAL2 (SENSORES Y ACKS) ----------------
-  if (Serial2.available() > 0) {
-    String uartMessage = Serial2.readStringUntil('\n');
-    uartMessage.trim();
-
-    if (uartMessage.length() > 0) {
-      StaticJsonDocument<300> doc;
-      DeserializationError err = deserializeJson(doc, uartMessage);
-
-      if (!err) {
-        const char* node = doc["node"];
-
-        // 1. Datos procedentes de ESP32 #1 (Sensores)
-        if (node && strcmp(node, "ESP32_1") == 0) {
-          lastFoodStatus  = doc["food_status"] | "EMPTY";
-          lastWaterStatus = doc["water_status"] | "EMPTY";
-          lastWeightG     = doc["dish_weight_g"] | 0.0;
-
-          Serial.printf("[ESP32 #3 <- Sensores] Comida: %s | Agua: %s | Peso: %.1fg\n",
-                        lastFoodStatus.c_str(), lastWaterStatus.c_str(), lastWeightG);
-        }
-        // 2. Confirmaciones procedentes de ESP32 #2 (Actuadores)
-        else if (node && strcmp(node, "ESP32_2") == 0) {
-          const char* ack = doc["ack"];
-          const char* status = doc["status"];
-          Serial.printf("[ESP32 #3 <- Actuadores ACK] Acción: %s | Estado: %s\n", ack, status);
-
-          // Reenviar ACK a Android si corresponde
-          if (ack && strcmp(ack, "DISPENSE") == 0 && status && strcmp(status, "COMPLETED") == 0) {
-            sendEncryptedToAndroid("ACK;dispense;COMPLETED");
-          }
-        }
+        if(freshSensors()) {
+          sendMessage("LECTURA;peso;"+String(weight,1));
+          sendMessage("LECTURA;agua;"+String(water?100:0));
+        } else error("sensores","Lecturas no vigentes");
       }
     }
   }
-
-  // ---------------- HORARIO AUTÓNOMO RTC DS3231 ----------------
-  if (currentMillis - lastRTCCheck >= RTC_INTERVAL_MS) {
-    lastRTCCheck = currentMillis;
-
-    if (rtcFound) {
-      DateTime now = rtc.now();
-      if (now.hour() == TARGET_HOUR && now.minute() == TARGET_MIN) {
-        if (!dispenseExecutedToday) {
-          Serial.printf("[ESP32 #3 Hub RTC] Disparo horario programado: %02d:%02d -> Dispensando %dg\n",
-                        TARGET_HOUR, TARGET_MIN, TARGET_GRAMS);
-          
-          StaticJsonDocument<200> doc;
-          doc["cmd"] = "DISPENSE";
-          doc["portion_g"] = TARGET_GRAMS;
-          doc["timestamp"] = now.unixtime();
-          String out;
-          serializeJson(doc, out);
-          sendInterNodeCommand(out);
-
-          dispenseExecutedToday = true;
-        }
-      } else {
-        dispenseExecutedToday = false;
-      }
-    }
-  }
+  now=millis();
+  if(!pending.isEmpty()&&now-pendingAt>6000) { error(pending,"Sin confirmacion del actuador"); pending=""; stopActuators(); }
+  checkAutonomousSchedule();
+  delay(1);
 }
-

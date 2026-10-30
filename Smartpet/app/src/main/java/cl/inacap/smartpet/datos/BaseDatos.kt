@@ -59,20 +59,33 @@ class BaseDatos(context: Context) : SQLiteOpenHelper(context, "smartpet.db", nul
         }
         return list
     }
-    fun registrarReporte(tipo: String, valorAnterior: Double, valorNuevo: Double, detalle: String = "") {
+    fun registrarReporte(tipo: String, valorAnterior: Double, valorNuevo: Double, detalle: String = "", origen: String = "DESCONOCIDO") {
+        require(origen in listOf("REAL", "SIMULACION", "DESCONOCIDO"))
         writableDatabase.insert("reportes", null, ContentValues().apply {
             put("momento", System.currentTimeMillis()); put("tipo", tipo); put("valorAnterior", valorAnterior)
-            put("valorNuevo", valorNuevo); put("detalle", detalle); put("origen", "SIMULACION")
+            put("valorNuevo", valorNuevo); put("detalle", detalle); put("origen", origen)
         })
+    }
+    fun borrarHistorial() {
+        writableDatabase.beginTransaction()
+        try {
+            writableDatabase.delete("lecturas", null, null)
+            writableDatabase.delete("reportes", null, null)
+            writableDatabase.setTransactionSuccessful()
+        } finally { writableDatabase.endTransaction() }
     }
     fun reportes(limite: Int = 50): List<ReporteConsumo> {
         val list = mutableListOf<ReporteConsumo>()
         readableDatabase.rawQuery("SELECT id,momento,tipo,valorAnterior,valorNuevo,detalle,origen FROM reportes ORDER BY momento DESC LIMIT ?", arrayOf(limite.toString())).use {
             while (it.moveToNext()) list.add(ReporteConsumo(it.getInt(0), it.getLong(1), it.getString(2), it.getDouble(3), it.getDouble(4),
-                (it.getString(5) ?: "") + if (it.getString(6) == "LEGACY") " · Registro anterior sin verificación" else " · Simulación Android"))
+                (it.getString(5) ?: "") + when (it.getString(6)) { "REAL" -> " · ESP32"; "SIMULACION" -> " · Simulación Android"; else -> " · Origen sin verificar" }))
         }
         return list
     }
 }
 data class Lectura(val id: Int, val momento: Long, val clave: String, val valor: Double)
-data class ReporteConsumo(val id: Int, val momento: Long, val tipo: String, val valorAnterior: Double, val valorNuevo: Double, val detalle: String)
+data class ReporteConsumo(val id: Int, val momento: Long, val tipo: String, val valorAnterior: Double, val valorNuevo: Double, val detalle: String) {
+    // El marcador se persiste junto al reporte; no se deduce el sensor de valores 0/100.
+    val aguaBinaria get() = tipo == "agua" && detalle.startsWith("Flotador binario:")
+    val transicionBinaria get() = "Pasó de nivel ${if (valorAnterior >= 20) "suficiente" else "bajo"} a nivel ${if (valorNuevo >= 20) "suficiente" else "bajo"}"
+}

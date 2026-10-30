@@ -23,7 +23,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
             ACTION_DISPENSE_40 -> Sesion.enviarComando("dispense", "40")
             ACTION_FILL_SAFE_FOOD -> {
                 val gramos = (85.0 - (Sesion.nivelAlimento.value ?: return)).coerceIn(0.0, 60.0)
-                if (gramos >= 1) Sesion.enviarComando("dispense", "%.1f".format(java.util.Locale.US, gramos))
+                if (gramos >= 10) Sesion.enviarComando("dispense", gramos.toInt().toString())
             }
             ACTION_REFILL_MANUAL_WATER -> Sesion.enviarComando("refill_water", "ON")
             ACTION_CLEAN_WATER_DONE -> Sesion.registrarLimpiezaAgua(context)

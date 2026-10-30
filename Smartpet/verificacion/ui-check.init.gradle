@@ -1,0 +1,7 @@
+def checkDir = new File(System.getenv('SMARTPET_CHECK_DIR') ?: new File(gradle.startParameter.currentDir, 'verificacion').absolutePath)
+allprojects {
+    plugins.withId('com.android.application') {
+        android.buildTypes.getByName('debug').applicationIdSuffix = '.verificacion'
+        android.sourceSets.getByName('androidTest').kotlin.srcDir(checkDir)
+    }
+}

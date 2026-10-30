@@ -30,9 +30,12 @@ object Cripto {
         return MessageDigest.isEqual(hash, expectedHash)
     }
 
-    fun deriveAESKey(pin: String): SecretKeySpec {
-        val defaultSalt = "SmartPetSalt_123".toByteArray()
-        val spec = PBEKeySpec(pin.toCharArray(), defaultSalt, 10000, 256)
+    fun nuevaSal(): ByteArray = ByteArray(16).also { SecureRandom().nextBytes(it) }
+
+    fun deriveAESKey(pin: String, salt: ByteArray): SecretKeySpec {
+        require(pin.matches(Regex("[0-9]{6}"))) { "El PIN debe tener seis dígitos" }
+        require(salt.size == 16) { "La sal debe tener 16 bytes" }
+        val spec = PBEKeySpec(pin.toCharArray(), salt, 120000, 256)
         val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
         val keyBytes = factory.generateSecret(spec).encoded
         return SecretKeySpec(keyBytes, "AES")

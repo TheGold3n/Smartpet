@@ -44,6 +44,10 @@ object Sesion {
     val mensaje = _mensaje.asStateFlow()
     private val _pendiente = MutableStateFlow(false)
     val pendiente = _pendiente.asStateFlow()
+    private val _origen = MutableStateFlow(OrigenNodo.DESCONOCIDO)
+    val origen = _origen.asStateFlow()
+    private val _aguaBinaria = MutableStateFlow(false)
+    val aguaBinaria = _aguaBinaria.asStateFlow()
     private var comandoEsperado = ""
     val umbralCritico = 20.0
     val esOperador get() = _autenticado.value && _rol.value == "operador"
@@ -56,15 +60,23 @@ object Sesion {
     }
     private fun codigo() = (100000 + SecureRandom().nextInt(900000)).toString()
     fun pinNodo(lectura: Boolean = false): String {
-        val prefs = context.getSharedPreferences("smartpet_prefs", Context.MODE_PRIVATE)
         val key = if (lectura) "pin_nodo_lectura" else "pin_nodo_control"
-        val existente = prefs.getString(key, null)
-        if (existente != null) return existente
-        var nuevo = codigo()
-        if (lectura) while (nuevo == pinNodo()) nuevo = codigo()
-        prefs.edit().putString(key, nuevo).apply()
-        return nuevo
+        return try {
+            cl.inacap.smartpet.seguridad.SecretosNodo.obtener(context, key) {
+                var nuevo = codigo()
+                if (lectura) {
+                    val control = pinNodo()
+                    check(control.isNotEmpty()) { "PIN de control no disponible" }
+                    while (nuevo == control) nuevo = codigo()
+                }
+                nuevo
+            }
+        } catch (_: Exception) {
+            _mensaje.value = "No se pudo acceder al PIN protegido. Revisa el almacenamiento del dispositivo."
+            ""
+        }
     }
+
     fun autenticar(usuario: String, pass: String): Boolean {
         val resultado = BaseDatos(context).use { it.autenticar(usuario.trim(), pass) } ?: return false
         usuarioActual = usuario.trim()
@@ -91,6 +103,8 @@ object Sesion {
         _enlaceActivo.value?.cerrar()
         _enlaceActivo.value = null
         simulador.detener()
+        _origen.value = OrigenNodo.DESCONOCIDO
+        _aguaBinaria.value = false
         _nivelAlimento.value = null
         _nivelAgua.value = null
         _dispensadorActivo.value = false
@@ -108,6 +122,8 @@ object Sesion {
             launch {
                 enlace.estado.collect { estado ->
                     if (estado != "Conectado") {
+                        _origen.value = OrigenNodo.DESCONOCIDO
+                        _aguaBinaria.value = false
                         esperaAck?.cancel(); _pendiente.value = false
                         dispensado?.cancel(); bombaTimeout?.cancel()
                         simulador.detener()
@@ -141,6 +157,7 @@ object Sesion {
     }
     private suspend fun enviarLecturas(enlace: Enlace) {
         val estado = simulador.actual()
+        enviarSeguro(enlace, Mensaje("META", "origen", "SIMULACION"))
         enviarSeguro(enlace, Mensaje("LECTURA", "peso", "%.1f".format(java.util.Locale.US, estado.peso)))
         enviarSeguro(enlace, Mensaje("LECTURA", "agua", "%.1f".format(java.util.Locale.US, estado.agua)))
         enviarSeguro(enlace, Mensaje("ESTADO", "dispense", if (estado.dispensador) "ON" else "OFF"))
@@ -181,6 +198,10 @@ object Sesion {
     private var alertaAgua = false
     private suspend fun procesarPanel(msg: Mensaje) {
         when (msg.tipo) {
+            "META" -> when (msg.clave) {
+                "origen" -> _origen.value = OrigenNodo.desde(msg)
+                "agua" -> _aguaBinaria.value = msg.valor == "BINARIA"
+            }
             "LECTURA" -> {
                 val valor = msg.valor.toDoubleOrNull() ?: return
                 if (!valor.isFinite() || valor !in 0.0..100.0 || msg.clave !in listOf("peso", "agua")) return
@@ -190,7 +211,8 @@ object Sesion {
                     db.guardarLectura(msg.clave, valor)
                     if (anterior != null && kotlin.math.abs(valor - anterior) >= 0.1) db.registrarReporte(
                         if (msg.clave == "peso") "comida" else "agua", anterior, valor,
-                        if (valor < anterior) "Consumo simulado" else "Nivel simulado aumentado")
+                        if (msg.clave == "agua" && _aguaBinaria.value) "Flotador binario: cambio de estado"
+                        else if (valor < anterior) "Nivel disminuido" else "Nivel aumentado", _origen.value.name)
                 } }
                 if (msg.clave == "peso") {
                     if (valor < 20 && !alertaComida) Notificaciones.mostrarAlertaComida(context, 2, valor, usuarioActual)
@@ -205,10 +227,16 @@ object Sesion {
                 "pump" -> _bombaActiva.value = msg.valor == "ON"
             }
             "ACK", "ERROR" -> {
+                if (msg.tipo == "ERROR" && msg.clave == "sensores") {
+                    _nivelAlimento.value = null
+                    _nivelAgua.value = null
+                }
                 _mensaje.value = when {
                     msg.tipo == "ERROR" -> "Rechazado: ${msg.valor}"
                     msg.clave == "dispense" && msg.valor == "IN_PROGRESS" -> "Dispensando..."
-                    msg.clave == "dispense" -> "Dispensado simulado completado"
+                    msg.clave == "dispense" && msg.valor == "COMPLETED" -> "Dispensado completado por el nodo"
+                    msg.clave == "dispense" && msg.valor == "STOPPED" -> "Dispensado interrumpido por seguridad"
+                    msg.clave == "dispense" -> "Estado del dispensado: ${msg.valor}"
                     msg.clave == "refill_water" -> "Relleno simulado confirmado por el nodo"
                     msg.clave == "pump" && msg.valor == "TIMEOUT" -> "Bomba apagada por límite de 60 segundos"
                     msg.clave == "pump" -> "Bomba ${if (msg.valor == "ON") "encendida" else "apagada"}"
@@ -221,6 +249,7 @@ object Sesion {
         }
     }
     fun enviarComando(clave: String, valor: String) {
+        if (clave == "refill_water" && !_origen.value.permiteRellenoSimulado) { _mensaje.value = "Relleno simulado disponible solo en el nodo Android"; return }
         if (!puedeControlar) { _mensaje.value = "Se requiere operador, PIN de control y conexión activa"; return }
         if (_pendiente.value && clave != "emergency_stop") { _mensaje.value = "Espera la confirmación de la orden anterior"; return }
         esperaAck?.cancel()
@@ -236,6 +265,10 @@ object Sesion {
             delay(7000)
             _pendiente.value = false; _mensaje.value = "El nodo no confirmó la orden"
         }
+    }
+    suspend fun borrarHistorialLocal() {
+        check(esOperador && _enlaceActivo.value == null) { "Desconecta el nodo e ingresa como operador" }
+        withContext(Dispatchers.IO) { BaseDatos(context).use { it.borrarHistorial() } }
     }
     fun registrarLimpiezaAgua(context: Context) {
         if (!puedeControlar) return

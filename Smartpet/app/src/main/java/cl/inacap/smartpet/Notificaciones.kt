@@ -13,7 +13,7 @@ object Notificaciones {
     private const val CHANNEL_ID = "smartpet_alerts"
     fun createChannel(context: Context) {
         val channel = NotificationChannel(CHANNEL_ID, "Alertas SmartPet", NotificationManager.IMPORTANCE_HIGH).apply {
-            description = "Lecturas y estado de la simulación SmartPet"
+            description = "Lecturas y estado del nodo SmartPet"
         }
         (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).createNotificationChannel(channel)
     }
@@ -29,14 +29,14 @@ object Notificaciones {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     fun mostrar(context: Context, id: Int, titulo: String, texto: String) { publicar(context, id, builder(context, titulo, texto)) }
     fun mostrarAlertaComida(context: Context, id: Int, actualGramos: Double, usuario: String = "Amigo") {
-        val b = builder(context, "🐾 $usuario, queda poca comida", "Lectura del nodo: %.1f g en el plato (simulación).".format(actualGramos))
+        val b = builder(context, "Queda poca comida", "${Sesion.origen.value.etiqueta}: %.1f g en el plato.".format(actualGramos))
         if (Sesion.puedeControlar) b.addAction(android.R.drawable.ic_input_add, "Solicitar 40 g",
             accion(context, NotificationActionReceiver.ACTION_DISPENSE_40, id, 101))
         publicar(context, id, b)
     }
     fun mostrarAlertaAgua(context: Context, id: Int, actualPorcentaje: Double, usuario: String = "Amigo") {
-        val b = builder(context, "💧 $usuario, queda poca agua", "Lectura del nodo: %.1f %% (simulación).".format(actualPorcentaje))
-        if (Sesion.puedeControlar) b.addAction(android.R.drawable.ic_input_add, "Simular relleno",
+        val b = builder(context, "Queda poca agua", if (Sesion.aguaBinaria.value) "Flotador: nivel de agua bajo" else "${Sesion.origen.value.etiqueta}: %.1f %%".format(actualPorcentaje))
+        if (Sesion.puedeControlar && Sesion.origen.value.permiteRellenoSimulado) b.addAction(android.R.drawable.ic_input_add, "Simular relleno",
             accion(context, NotificationActionReceiver.ACTION_REFILL_MANUAL_WATER, id, 201))
         publicar(context, id, b)
     }

@@ -1,0 +1,101 @@
+[
+  {
+    "event": "physical_connection",
+    "monotonic_s": 202334.8696903,
+    "node": "Samsung A52s SM-A528B Android 14",
+    "panel": "Samsung S22+ SM-S906E Android 16",
+    "medium": "Wi-Fi same LAN",
+    "authenticated_access": "operador"
+  },
+  {
+    "event": "dispense",
+    "monotonic_s": 202345.8309453,
+    "portion_g": 34,
+    "before_g": 50.0,
+    "after_g": 84.0,
+    "node_and_panel_match": true
+  },
+  {
+    "event": "water_telemetry",
+    "monotonic_s": 202360.4276987,
+    "node_value": "66.1 %",
+    "panel_value": "66.1 %",
+    "match": true
+  },
+  {
+    "event": "pump_on",
+    "monotonic_s": 202367.7900016,
+    "panel_observation_ms": 2380.112499988172,
+    "node_confirmed": true,
+    "timing_scope": "UI observation includes USB automation and hierarchy dump; not network RTT"
+  },
+  {
+    "event": "pump_off",
+    "monotonic_s": 202375.1592854,
+    "panel_observation_ms": 2383.7324999913108,
+    "node_confirmed": true,
+    "timing_scope": "UI observation includes USB automation and hierarchy dump; not network RTT"
+  },
+  {
+    "event": "pump_on",
+    "monotonic_s": 202382.5733581,
+    "panel_observation_ms": 2351.4163000218105,
+    "node_confirmed": true,
+    "timing_scope": "UI observation includes USB automation and hierarchy dump; not network RTT"
+  },
+  {
+    "event": "pump_off",
+    "monotonic_s": 202390.0100194,
+    "panel_observation_ms": 2457.4480000010226,
+    "node_confirmed": true,
+    "timing_scope": "UI observation includes USB automation and hierarchy dump; not network RTT"
+  },
+  {
+    "event": "pump_on",
+    "monotonic_s": 202397.5262637,
+    "panel_observation_ms": 2483.2869000092614,
+    "node_confirmed": true,
+    "timing_scope": "UI observation includes USB automation and hierarchy dump; not network RTT"
+  },
+  {
+    "event": "pump_off",
+    "monotonic_s": 202405.0469672,
+    "panel_observation_ms": 2483.4506000042893,
+    "node_confirmed": true,
+    "timing_scope": "UI observation includes USB automation and hierarchy dump; not network RTT"
+  },
+  {
+    "event": "pump_on",
+    "monotonic_s": 202418.4653501,
+    "panel_observation_ms": 2528.3436000172514,
+    "node_confirmed": true,
+    "timing_scope": "UI observation includes USB automation and hierarchy dump; not network RTT"
+  },
+  {
+    "event": "wifi_loss_fail_safe",
+    "monotonic_s": 202429.0768265,
+    "node_pump_off": true,
+    "observed_within_ms": 10611.02199999732,
+    "timing_scope": "upper bound includes polling/dump; not exact actuation timestamp"
+  },
+  {
+    "event": "physical_manual_reconnect",
+    "monotonic_s": 202450.8227435,
+    "connected": true,
+    "observed_within_ms": 3931.8489000143018,
+    "timing_scope": "tap to UI observation including USB/dump"
+  },
+  {
+    "event": "final_state",
+    "monotonic_s": 202456.0769814,
+    "panel_connected": true,
+    "node_pump_off": true,
+    "dispensador_closed": true,
+    "wifi_restored": true
+  },
+  {
+    "event": "suite_finished",
+    "monotonic_s": 202457.7477527,
+    "success": true
+  }
+]

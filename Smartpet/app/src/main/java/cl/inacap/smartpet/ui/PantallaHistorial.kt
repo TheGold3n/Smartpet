@@ -89,13 +89,13 @@ fun PantallaHistorial(onBack: () -> Unit) {
                     Spacer(modifier = Modifier.width(8.dp))
                     Column {
                         Text(
-                            text = "Historial de Simulación",
+                            text = "Historial del nodo",
                             fontSize = 20.sp,
                             fontWeight = FontWeight.Bold,
                             color = petBrown
                         )
                         Text(
-                            text = "Lecturas recibidas del nodo Android",
+                            text = "Cada registro identifica su origen",
                             fontSize = 12.sp,
                             color = Color.Gray
                         )
@@ -188,7 +188,7 @@ fun PantallaHistorial(onBack: () -> Unit) {
 
                                         // Frase exacta solicitada: "pasó de X a Y"
                                         Text(
-                                            text = if (isAgua) {
+                                            text = if (rep.aguaBinaria) rep.transicionBinaria else if (isAgua) {
                                                 "Pasó de ${String.format(Locale.US, "%.1f", rep.valorAnterior)}% a ${String.format(Locale.US, "%.1f", rep.valorNuevo)}%"
                                             } else {
                                                 "Pasó de ${String.format(Locale.US, "%.1f", rep.valorAnterior)}g a ${String.format(Locale.US, "%.1f", rep.valorNuevo)}g"
@@ -203,7 +203,7 @@ fun PantallaHistorial(onBack: () -> Unit) {
                                         // Detalle y variación (+30g o -3.3g)
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             Text(
-                                                text = if (esRecarga) {
+                                                text = if (rep.aguaBinaria) "Cambio binario" else if (esRecarga) {
                                                     "+${String.format(Locale.US, "%.1f", diff)} $unidad"
                                                 } else {
                                                     "${String.format(Locale.US, "%.1f", diff)} $unidad"

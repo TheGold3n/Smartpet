@@ -27,6 +27,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 import cl.inacap.smartpet.Sesion
 import cl.inacap.smartpet.enlace.*
 import cl.inacap.smartpet.util.QrUtil
@@ -44,6 +45,8 @@ fun PantallaConexion(onConnectedNodo: () -> Unit, onConnectedPanel: () -> Unit) 
     var dispositivos by remember { mutableStateOf<List<BluetoothDevice>>(emptyList()) }
     var seleccionado by remember { mutableStateOf<BluetoothDevice?>(null) }
     var credenciales by remember { mutableStateOf(false) }
+    var borrarHistorial by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     val rol by Sesion.rol.collectAsState()
     LaunchedEffect(rol) { if (!Sesion.esOperador) nodo = false }
     val adapter = remember { context.getSystemService(BluetoothManager::class.java)?.adapter }
@@ -109,8 +112,8 @@ fun PantallaConexion(onConnectedNodo: () -> Unit, onConnectedPanel: () -> Unit) 
             OutlinedTextField(pin, { pin = it.filter(Char::isDigit).take(6) }, shape = RoundedCornerShape(14.dp), label = { Text("PIN mostrado por el nodo") },
                 leadingIcon = { Icon(Icons.Default.Lock, null, tint = PetOrange) }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
             if (wifi) {
-                OutlinedTextField(ip, { ip = it.trim() }, shape = RoundedCornerShape(14.dp), label = { Text("IP del celular nodo") }, leadingIcon = { Icon(Icons.Default.Router, null, tint = PetBlue) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                Text("Busca la IP en el nodo. Una dirección de ejemplo no conecta los celulares.")
+                OutlinedTextField(ip, { ip = it.trim() }, shape = RoundedCornerShape(14.dp), label = { Text("IP del nodo (ESP32 o Android)") }, leadingIcon = { Icon(Icons.Default.Router, null, tint = PetBlue) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Text("Conecta al Wi-Fi del ESP32 o a la misma red del nodo Android e introduce su IP.")
                 OutlinedButton(shape = RoundedCornerShape(16.dp), onClick = {
                     if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) escanear()
                     else permisoCamara.launch(Manifest.permission.CAMERA)
@@ -155,7 +158,21 @@ fun PantallaConexion(onConnectedNodo: () -> Unit, onConnectedPanel: () -> Unit) 
         }, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)) { Text(if (nodo) "Iniciar Nodo Simulador" else "Establecer Conexión") }
         }
         OutlinedButton(shape = RoundedCornerShape(16.dp), onClick = { credenciales = true }, modifier = Modifier.fillMaxWidth()) { Text("Cambiar mi usuario y contraseña") }
+        Text("Privacidad: las cuentas y lecturas se guardan en este dispositivo. No hay nube. Las notificaciones muestran niveles; puedes desactivarlas en Ajustes. Al desinstalar se eliminan los datos locales.")
+        if (Sesion.esOperador) TextButton(onClick = { borrarHistorial = true }) { Text("Eliminar historial local") }
         TextButton(shape = RoundedCornerShape(16.dp), onClick = { Sesion.cerrarSesion() }) { Text("Cerrar sesión") }
     }
+    if (borrarHistorial) AlertDialog(
+        onDismissRequest = { borrarHistorial = false },
+        title = { Text("Eliminar historial de este dispositivo") },
+        text = { Text("Se eliminarán todas las lecturas y reportes compartidos en este teléfono. Las cuentas se conservarán. Debes estar desconectado del nodo. Esta acción no se puede deshacer.") },
+        confirmButton = { TextButton(onClick = {
+            borrarHistorial = false
+            scope.launch {
+                error = runCatching { Sesion.borrarHistorialLocal() }.fold({ "Historial eliminado" }, { it.message ?: "No se pudo eliminar el historial" })
+            }
+        }) { Text("Eliminar") } },
+        dismissButton = { TextButton(onClick = { borrarHistorial = false }) { Text("Cancelar") } }
+    )
     if (credenciales) DialogoCambiarCredenciales(onDismiss = { credenciales = false }, onSuccess = { credenciales = false })
 }

@@ -36,14 +36,27 @@ class SeguridadTest {
         assertEquals(Mensaje("CMD","pump","OFF"),s.recibir("V2;session;C;1;CMD;pump;OFF"))
     }
     @Test fun gcmRejectsWrongPinAndModifiedCiphertext() {
-        val key = Cripto.deriveAESKey("234567")
+        val salt = Cripto.nuevaSal()
+        val key = Cripto.deriveAESKey("234567", salt)
         val encoded = Cripto.encrypt("CMD;dispense;30",key)
         assertEquals("CMD;dispense;30",Cripto.decrypt(encoded,key))
-        assertNull(Cripto.decrypt(encoded,Cripto.deriveAESKey("765432")))
+        assertNull(Cripto.decrypt(encoded,Cripto.deriveAESKey("765432", salt)))
         val bytes = Base64.getDecoder().decode(encoded)
         bytes[15] = (bytes[15].toInt() xor 1).toByte()
         assertNull(Cripto.decrypt(Base64.getEncoder().encodeToString(bytes),key))
         assertNull(Cripto.decrypt("AA==",key))
+    }
+    @Test fun sessionSaltChangesKeyAndCannotBeOmittedOrTruncated() {
+        val salt = Cripto.nuevaSal()
+        val key = Cripto.deriveAESKey("234567", salt)
+        assertArrayEquals(key.encoded, Cripto.deriveAESKey("234567", salt).encoded)
+        val other = Cripto.deriveAESKey("234567", Cripto.nuevaSal())
+        assertFalse(key.encoded.contentEquals(other.encoded))
+        assertNull(Cripto.decrypt(Cripto.encrypt("HELLO;operador;nonce", key), other))
+        for (size in listOf(0, 15, 17)) {
+            assertThrows(IllegalArgumentException::class.java) { Cripto.deriveAESKey("234567", ByteArray(size)) }
+        }
+        assertThrows(IllegalArgumentException::class.java) { Cripto.deriveAESKey("12345x", salt) }
     }
     @Test fun passwordHashesAreSaltedAndRejectWrongPassword() {
         val a = Cripto.hashPassword("segura123")
